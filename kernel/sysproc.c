@@ -91,3 +91,18 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_trace(void)
+{
+  int mask;
+
+  // 直接调用 argint，它会把第0个参数的值放入 mask 变量中
+  argint(0, &mask);
+
+  // 将获取到的 mask 值赋给当前进程的 tracemask
+  myproc()->tracemask = mask;
+
+  // 成功返回 0
+  return 0;
+}
