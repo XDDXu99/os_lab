@@ -62,6 +62,8 @@ void            itrunc(struct inode*);
 void            ramdiskinit(void);
 void            ramdiskintr(void);
 void            ramdiskrw(struct buf*);
+void            *superalloc(void); 
+void            superfree(void *); 
 
 // kalloc.c
 void*           kalloc(void);
