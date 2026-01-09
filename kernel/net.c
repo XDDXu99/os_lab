@@ -19,10 +19,42 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+#define UDP_MAX_PORTS 16
+#define UDP_MAX_QUEUE 16
+
+struct udp_pkt {
+  char *buf;
+  int len;
+  int off;
+  uint32 src;
+  uint16 sport;
+};
+
+struct udp_queue {
+  int used;
+  uint16 port;
+  int head;
+  int tail;
+  int count;
+  struct udp_pkt pkts[UDP_MAX_QUEUE];
+};
+
+static struct udp_queue udp_queues[UDP_MAX_PORTS];
+
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+}
+
+static struct udp_queue *
+udp_lookup(uint16 port)
+{
+  for(int i = 0; i < UDP_MAX_PORTS; i++){
+    if(udp_queues[i].used && udp_queues[i].port == port)
+      return &udp_queues[i];
+  }
+  return 0;
 }
 
 
@@ -34,10 +66,28 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  int port;
+  argint(0, &port);
 
+  acquire(&netlock);
+  if(udp_lookup(port)){
+    release(&netlock);
+    return -1;
+  }
+
+  for(int i = 0; i < UDP_MAX_PORTS; i++){
+    if(!udp_queues[i].used){
+      udp_queues[i].used = 1;
+      udp_queues[i].port = port;
+      udp_queues[i].head = 0;
+      udp_queues[i].tail = 0;
+      udp_queues[i].count = 0;
+      release(&netlock);
+      return 0;
+    }
+  }
+
+  release(&netlock);
   return -1;
 }
 
@@ -49,10 +99,26 @@ sys_bind(void)
 uint64
 sys_unbind(void)
 {
-  //
-  // Optional: Your code here.
-  //
+  int port;
+  argint(0, &port);
 
+  acquire(&netlock);
+  struct udp_queue *q = udp_lookup(port);
+  if(q == 0){
+    release(&netlock);
+    return -1;
+  }
+
+  while(q->count > 0){
+    struct udp_pkt *pkt = &q->pkts[q->head];
+    if(pkt->buf)
+      kfree(pkt->buf);
+    q->head = (q->head + 1) % UDP_MAX_QUEUE;
+    q->count--;
+  }
+
+  q->used = 0;
+  release(&netlock);
   return 0;
 }
 
@@ -74,10 +140,54 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  struct proc *p = myproc();
+  int dport;
+  uint64 srcaddr;
+  uint64 sportaddr;
+  uint64 bufaddr;
+  int maxlen;
+
+  argint(0, &dport);
+  argaddr(1, &srcaddr);
+  argaddr(2, &sportaddr);
+  argaddr(3, &bufaddr);
+  argint(4, &maxlen);
+
+  acquire(&netlock);
+  struct udp_queue *q = udp_lookup(dport);
+  if(q == 0){
+    release(&netlock);
+    return -1;
+  }
+
+  while(q->count == 0){
+    sleep(q, &netlock);
+  }
+
+  struct udp_pkt pkt = q->pkts[q->head];
+  q->head = (q->head + 1) % UDP_MAX_QUEUE;
+  q->count--;
+  release(&netlock);
+
+  int copylen = pkt.len;
+  if(copylen > maxlen)
+    copylen = maxlen;
+
+  if(copyout(p->pagetable, bufaddr, pkt.buf + pkt.off, copylen) < 0){
+    kfree(pkt.buf);
+    return -1;
+  }
+  if(copyout(p->pagetable, srcaddr, (char *)&pkt.src, sizeof(pkt.src)) < 0){
+    kfree(pkt.buf);
+    return -1;
+  }
+  if(copyout(p->pagetable, sportaddr, (char *)&pkt.sport, sizeof(pkt.sport)) < 0){
+    kfree(pkt.buf);
+    return -1;
+  }
+
+  kfree(pkt.buf);
+  return copylen;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -188,9 +298,79 @@ ip_rx(char *buf, int len)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
 
-  //
-  // Your code here.
-  //
+  if(len < sizeof(struct eth) + sizeof(struct ip)){
+    kfree(buf);
+    return;
+  }
+
+  struct eth *eth = (struct eth *) buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+  int ip_hlen = (ip->ip_vhl & 0x0f) * 4;
+  if(ip_hlen < sizeof(struct ip)){
+    kfree(buf);
+    return;
+  }
+  if(len < sizeof(struct eth) + ip_hlen){
+    kfree(buf);
+    return;
+  }
+
+  int ip_len = ntohs(ip->ip_len);
+  if(ip_len < ip_hlen || ip_len > len - (int)sizeof(struct eth)){
+    kfree(buf);
+    return;
+  }
+
+  if(ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+
+  if(ntohl(ip->ip_dst) != local_ip){
+    kfree(buf);
+    return;
+  }
+
+  if(ip_len < ip_hlen + (int)sizeof(struct udp)){
+    kfree(buf);
+    return;
+  }
+
+  struct udp *udp = (struct udp *)((char *)ip + ip_hlen);
+  int udp_len = ntohs(udp->ulen);
+  if(udp_len < sizeof(struct udp) || udp_len > ip_len - ip_hlen){
+    kfree(buf);
+    return;
+  }
+
+  int payload_len = udp_len - sizeof(struct udp);
+  uint16 dport = ntohs(udp->dport);
+  uint16 sport = ntohs(udp->sport);
+  uint32 src = ntohl(ip->ip_src);
+
+  acquire(&netlock);
+  struct udp_queue *q = udp_lookup(dport);
+  if(q == 0){
+    release(&netlock);
+    kfree(buf);
+    return;
+  }
+  if(q->count >= UDP_MAX_QUEUE){
+    release(&netlock);
+    kfree(buf);
+    return;
+  }
+
+  int idx = q->tail;
+  q->pkts[idx].buf = buf;
+  q->pkts[idx].len = payload_len;
+  q->pkts[idx].off = (char *)(udp + 1) - buf;
+  q->pkts[idx].src = src;
+  q->pkts[idx].sport = sport;
+  q->tail = (q->tail + 1) % UDP_MAX_QUEUE;
+  q->count++;
+  wakeup(q);
+  release(&netlock);
   
 }
 
